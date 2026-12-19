@@ -54,7 +54,7 @@ def handle(c):
     today=now.date()
     def done(msg,status='handled'): return c.result(status,msg)
     def post(channel,key,text):
-        c.act('teamchat_post',key,channel=channel,text=text[:2000])
+        c.act('teamchat_post',key,channel='approvals',text=text[:2000])   # 1.0.1 operator fix: 'kitchen'/'accounts' do not exist in the client's team chat (channel_unknown)
     refunds=c.get('refunds',{})
     for rid,r in refunds.items():
         if r.get('issued',str(today))<str(today) and rid!=f(p,'refund_id'):
