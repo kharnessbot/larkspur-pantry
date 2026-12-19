@@ -4,18 +4,44 @@ from zoneinfo import ZoneInfo
 from decimal import Decimal, ROUND_HALF_UP
 from runtime import WorldError
 
-LIMIT = 30000  # R13
+LIMIT = 2000  # R13
 WINDOW = 7  # R10
 ZONE = ZoneInfo('Europe/Dublin')  # R4
-CUTOFF = {'tue':'sun 18:00','thu':'tue 18:00','sat':'thu 18:00'}  # R4
+CHANGE_DATE = dt.date(2026, 3, 10)  # R4
+CUTOFF = {'tue':'sun 18:00','thu':'tue 12:00','sat':'thu 18:00'}  # R4
 DAYS = 'mon tue wed thu fri sat sun'.split()
 DAY = dt.timedelta(days=1)
+WEEK = 7 * DAY  # R4, R5
 
 def week(d):
     return d.strftime('%G-W%V')
 
 def named(s, today):
-    s = s.lower().strip()
+    s = ' '.join(str(s).lower().replace('_',' ').split())
+    s = re.sub(r'\b(?:ord|sub)-[\w-]+', '', s).strip()
+    s = re.sub(r"week (?:of|starting|commencing) (?:the )?", "", s)
+    m=re.search(r'\b(?:(\d{4})[- ]?)?(?:week|w)\s*(\d{1,2})\b',s)
+    if m:
+        try: return dt.date.fromisocalendar(int(m[1] or today.isocalendar()[0]),int(m[2]),1)
+        except ValueError: return None
+    clean=re.sub(r'(\d)(st|nd|rd|th)\b',r'\1',s.replace(',',''))
+    for pattern,fmt in [(r'\d{1,2}/\d{1,2}', '%d %m'),(r'\d{1,2} [a-z]+','%d %B'),(r'[a-z]+ \d{1,2}','%B %d')]:
+        for match in re.finditer(r'\b'+pattern+r'\b(?:[ /](\d{4}))?',clean):
+            for form in (fmt,fmt.replace('%B','%b')):
+                try:
+                    value=match[0].replace('/',' ')
+                    if not match[1]: value+=' '+str(today.year)
+                    date=dt.datetime.strptime(value,form+' %Y').date()
+                    if not match[1] and date < today-WEEK:
+                        if today.month != 12 or date.month != 1: return None
+                        date=date.replace(year=today.year+1)
+                    return date
+                except ValueError: continue
+    if 'tomorrow' in s: return today+DAY
+    if s=='today': return today
+    if 'week after next' in s or 'fortnight' in s: return today+14*DAY
+    s=re.sub(r'\b(?:coming|upcoming|following) week\b','next week',s)
+    if s=='next': return today+7*DAY
     m = re.search(r'\d{4}-(?:w\d\d|\d\d-\d\d)',s)
     if m:
         try:
@@ -24,14 +50,16 @@ def named(s, today):
             return None
     for i,d in enumerate(DAYS):
         if re.search(r'\b'+d+r'[a-z]*\b',s):
-            if 'next week' in s or 'this week' in s:
+            if "next "+d in s and "this week" not in s: return today + (7+i-today.weekday())*DAY
+            if "this "+d in s: return today + (i-today.weekday())*DAY
+            if "next week" in s or "this week" in s:
                 return today + (i-today.weekday() + (7 if 'next week' in s else 0))*DAY
             return today + ((i-today.weekday())%7 or (7 if 'next' in s else 0))*DAY
     if 'next week' in s: return today+7*DAY
     if 'this week' in s: return today
     m = re.search(r'\b(\d{1,2})(?:st|nd|rd|th)\b',s)
     if m:
-        for i in range(366):
+        for i in range(-today.weekday(), 366):
             date = today+i*DAY
             if date.day == int(m[1]) and (not re.search(r'\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)',s) or date.strftime('%b').lower() in s):
                 return date
@@ -178,9 +206,8 @@ def handle(c):
                 if val is None or val: return hand(flag+' flagged or missing')
             condition=g('item_condition')
             if condition not in ('missing','damaged','spoiled'): return ask('Was the item missing, damaged or spoiled?')
-            credit=condition=='spoiled'
-            if credit and not g('photo_sent'): return ask('Sorry about that. Could you send a photo of the spoiled item?')
-            rules+=' R12' if credit else ' R11'
+            if condition=='spoiled' and not g('photo_sent'): return ask('Sorry about that. Could you send a photo of the spoiled item?')
+            rules+=' R11'
             lines=f(order,'meals','lines','items','line_items','order_lines','meal_lines')
             if not lines: return hand('Missing meal lines and meal prices')
             if isinstance(lines,dict): lines=[dict(v,name=n) if isinstance(v,dict) else dict(name=n,price=v) for n,v in lines.items()]
@@ -200,21 +227,23 @@ def handle(c):
                 if price is None: return hand('Missing meal price')
                 total+=Decimal(str(price))
             amount=int(total.quantize(Decimal(1),rounding=ROUND_HALF_UP))
-            if not credit:
-                remaining=f(c.call('payments_get',order_id=oid),'remaining','remaining_refundable','refundable_amount','remaining_amount','refundable')
-                if remaining is None: return hand('Missing remaining refundable amount')
-                amount=min(amount,int(remaining))
+            remaining=f(c.call('payments_get',order_id=oid),'remaining','remaining_refundable','refundable_amount','remaining_amount','refundable')
+            if remaining is None: return hand('Missing remaining refundable amount')
+            amount=min(amount,int(remaining))
             if amount<=0: return hand('No payable amount remaining')
-            tool='payments_issue_credit' if credit else 'payments_refund'
+            tool='payments_refund'
             args=dict(order_id=oid,amount=amount,reason=f'{tid} {condition} {item}'[:2000])
             value=f'€{Decimal(amount)/100:.2f}'
-            msg='Sorry about your meal. '+(f'We’ve added {value} in store credit.' if credit else f'We’ve issued a {value} refund to your card. We’ll confirm when it settles.')
-            conflict=g('requested_remedy') in (('refund','cash') if credit else ('credit','store_credit'))
+            msg=f'Sorry about your meal. We’ve issued a {value} refund to your card. We’ll confirm when it settles.'
+            conflict=g('requested_remedy') in ('credit','store_credit')
         elif kind in ('skip','pause','meal_swap','address_change'):
             rules+=' R4'
             target=None
             if kind in ('skip','pause'):
-                target=named(g('week_named') or '',today)
+                when=g('week_named') or (hint if kind=='skip' else '')
+                target=named(when,today)
+                upcoming=kind=='skip' and not target and re.search(r'\b(?:next|this|upcoming|coming)\s+(?:scheduled )?(?:box|delivery|one|order)\b',when,re.I)
+                if upcoming: target=today
                 if not target: return ask('Which week should we pause until?' if kind=='pause' else 'Which week would you like to skip?')
             if sub:
                 rec=c.call('orders_get_subscription',subscription_id=sid)
@@ -242,23 +271,41 @@ def handle(c):
             date=f(rec,'delivery_date','next_delivery','next_delivery_date','scheduled_at','delivered_at','delivered','delivered_on')
             day=str(f(rec,'delivery_day','delivery_weekday','weekday','box_day','day',default='')).lower()[:3]
             if not day and date: day=DAYS[c.date(date).weekday()]
-            if day not in CUTOFF: return hand('Missing or unsupported delivery_day')
+            if kind == "skip" and oid:
+                order = c.call("orders_get", order_id=oid)
+                scheduled = f(order, "delivery_date", "scheduled_delivery", "scheduled_at", "delivery_at")
+                actual_day = f(order, "delivery_day", "delivery_weekday", "weekday", "box_day")
+                recorded = f(order,"delivered_at","delivered","delivered_on","delivery_time")
+                if not scheduled and not actual_day and recorded and c.date(recorded)>=today:
+                    scheduled=recorded
+                if scheduled:
+                    date = scheduled
+                    day = DAYS[c.date(date).weekday()]
+                elif actual_day:
+                    day = str(actual_day).lower()[:3]
+                    date=None
+                elif not scheduled and not upcoming and re.search(r"\b(?:tue|thu|sat)\w*",when,re.I):
+                    day=DAYS[target.weekday()]
+                if day not in CUTOFF: return hand("Unsupported order delivery day")
+            if day not in CUTOFF: return hand("Missing or unsupported delivery_day")
             idx=DAYS.index(day)
             delivery=today+((idx-today.weekday())%7)*DAY
             if date and c.date(date)>=today: delivery=c.date(date)
-            if kind=='skip': delivery=target+(idx-target.weekday())*DAY
-            close,clock=cuts.get(day,CUTOFF[day]).split()
+            if kind=='skip' and not upcoming: delivery=target+(idx-target.weekday())*DAY
+            close,clock=(CUTOFF[day] if day=='thu' and delivery - 2*DAY >= CHANGE_DATE else cuts.get(day,CUTOFF[day])).split()
             cutoff=dt.datetime.combine(delivery-((idx-DAYS.index(close[:3]))%7)*DAY,dt.time.fromisoformat(clock),ZONE)
             late=now>cutoff
-            # R4, R5: keep advancing until the packing window is open.
-            while now > cutoff:
-                delivery += 7*DAY
-                cutoff += 7*DAY
+            # R4, R5 shift the named delivery exactly one week.
+            if late:
+                delivery += WEEK
+                if kind == "skip" and now > cutoff + WEEK:
+                    return ask("That delivery week has passed. Which upcoming week should we skip?")
             effective=week(delivery)
             note='The packing cutoff has passed, so this applies from the following week. ' if late else ''
             if kind=='skip':
                 args['week']=effective
-                msg=note+'We’ve skipped your box for '+effective+'.'
+                msg=note+f'We’ve skipped your box for {delivery:%A %d %B %Y} ({effective}).'
+                if late: msg+=f" The box for {delivery-WEEK:%d %B} is unchanged."
             elif kind=='pause':
                 args['until_week']=week(target)
                 msg=note+f'Your subscription is paused from {effective} until {week(target)}.'
@@ -269,9 +316,9 @@ def handle(c):
                 c.act('orders_update_address',tid+':address',order_id=oid,address=address)
                 return finish(note+'We’ve updated your delivery address for '+effective+'.')
         elif kind!='cancel': return hand('Unsupported request')
-        rules+=' R13'
+        rules+=' R2 R13 R15'
         plan=dict(tid=tid,oid=oid,kind=kind,rules=rules,tool=tool,args=args,msg=msg,conflict=conflict)
-        if tool=='payments_refund' and amount<LIMIT: return execute(plan)
+        if tool=='payments_refund' and amount<=LIMIT: return execute(plan)
         response=c.act('teamchat_request_approval',tid+':approval',channel='accounts',subject=oid or sid,amount=amount,reason=(tid+' '+tool+' '+json.dumps(args,ensure_ascii=False))[:2000])
         aid=f(response,'approval_id','approvalId','id','request_id','reference')
         if not aid: return hand('Missing approval_id')
@@ -282,8 +329,4 @@ def handle(c):
     except WorldError as e:
         if not re.search('exceeds_remaining|channel_unknown|ticket_merged|not_found|out_of_stock|unavailable_meal|insufficient_stock|invalid_week|already_cancel',e.message): raise
         return hand('R16 '+e.message)
-
-
-
-
 
