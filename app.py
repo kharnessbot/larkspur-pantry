@@ -1,432 +1,347 @@
-import datetime as dt
 import re
+import datetime as dt
+from decimal import Decimal, ROUND_HALF_UP
 from zoneinfo import ZoneInfo
 from runtime import WorldError
 
-ZONE = ZoneInfo('Europe/Dublin') # R6
-LEAD, HOUR = 2, 18 # R6
-WINDOW = 7 # R19
-WEEK = 7 # R6 R8
-DAYS = {'tue':1,'thu':3,'sat':5} # R6
-CLAIMS = ('missing_item','spoiled_item')
-RULE = dict(zip(('skip','pause','cancel','address_change','meal_swap',*CLAIMS),
-                ('R7','R8','R9','R10','R11','R12','R14')))
+WINDOW = 7  # R24
+DAYS = {1:'Tuesday', 3:'Thursday', 5:'Saturday'}  # R9 R25
+LEAD, HOUR = 2, 18  # R9
+ZONE = ZoneInfo('Europe/Dublin')  # R9
+CUTOFFS = 'Packing closes at 18:00 Irish time on Sunday for Tuesday, Tuesday for Thursday and Thursday for Saturday.'  # R10
+FOLLOW = 'A colleague will follow up with you.'
+SIGN = '\n\nThe Larkspur Pantry team'
 
-def week(d):
-    return d.strftime('%G-W%V')
-
-def named(s,d):
-    s=str(s or '').lower()
-    m=re.search(r'(\d{4})-w(\d+)',s)
-    if m: return dt.date.fromisocalendar(int(m[1]),int(m[2]),1)
-    m=re.search(r'\d{4}-\d\d-\d\d',s)
-    if m: return dt.date.fromisoformat(m[0])
-    for i,w in enumerate('zero one two three four five six seven eight nine ten eleven twelve'.split()):
-        s=re.sub(r'\b'+w+r'\b',str(i),s)
-    m=re.search(r'(\d+|a|an)\s+(day|week|month|fortnight)',s)
-    if m or 'fortnight' in s:
-        n=int(m[1]) if m and m[1].isdigit() else 1
-        unit=m[2] if m else 'fortnight'
-        if unit=='month':
-            y,b=divmod(d.month-1+n,12)
-            return min(dt.date(d.year+y,b+1,1)+dt.timedelta(days=d.day-1),
-                       dt.date(d.year+y+(b==11),(b+1)%12+1,1)-dt.timedelta(days=1))
-        return d+dt.timedelta(days=n*{'day':1,'week':WEEK,'fortnight':14}[unit])
-    if 'next week' in s: return d+dt.timedelta(days=WEEK)
-    if 'this week' in s: return d
-    m=re.search(r'\b(\d{1,2})(?:st|nd|rd|th)?\b',s)
-    if m:
-        month=next((i for i,x in enumerate('jan feb mar apr may jun jul aug sep oct nov dec'.split(),1) if x in s),None)
-        for i in range(13):
-            y,b=divmod(d.month-1+i,12)
-            if month and month!=b+1: continue
-            try: date=dt.date(d.year+y,b+1,int(m[1]))
-            except ValueError: continue
-            if date>=d: return date
-    return None
 
 def words(s):
-    return {w.rstrip('s') for w in re.findall(r'\w+',str(s).lower()) if w not in ('the','and','with','a','meal','box')}
+    return {w.rstrip('s') for w in re.findall(r'\w+', str(s).lower())
+            if w not in ('the','a','and','with','meal','box','of')}
 
-def handle(c):
-    f,p,k=c.find,c.payload,c.kind
-    now=c.now.astimezone(ZONE)
-    today=now.date()
-    def done(msg,status='handled'): return c.result(status,msg)
-    def post(channel,key,text):
-        c.act('teamchat_post',key,channel='approvals',text=text[:2000])   # 1.0.1 operator fix: 'kitchen'/'accounts' do not exist in the client's team chat (channel_unknown)
-    refunds=c.get('refunds',{})
-    for rid,r in refunds.items():
-        if r.get('issued',str(today))<str(today) and rid!=f(p,'refund_id'):
-            post('accounts',r['tid']+':late:'+rid,f"{rid} {r['oid']} {r['amount']} cents awaiting settlement")
-    if k=='schedule.packing_report':
-        w=f(p,'week')
-        for rid,r in refunds.items():
-            post('accounts',r['tid']+':late:'+rid,f"{rid} {r['oid']} {r['amount']} cents awaiting settlement")
-        log=c.get('log:'+w,{})
-        boxes=c.get('packed:'+w,[])
-        summary=f"{w} delivery days: Tuesday (Tue), Thursday (Thu), Saturday (Sat). Boxes packed on record: {len(boxes)} {', '.join(boxes)}. Skips, pauses, cancellations, swaps and open complaints: " +(' | '.join(log.values()) or 'No recorded actions.')
-        c.act('kitchen_file_packing_report','report:'+w,week=w,summary=summary[:2000])
-        return done('R23, R15: report filed')
-    if k not in ('ticket.created','approval.decided','refund.settled'):
-        return done('Unsupported event','rejected')
-    event='event:'+str(f(p,'event_id'))
-    if k!='ticket.created' and c.get(event,None):
-        saved=c.get(event,None)
-        return done(*saved) if isinstance(saved,list) else done(saved)
-    if k=='approval.decided':
-        aid=f(p,'approval_id')
-        tid=c.get('approval:'+aid,None)
-        if not tid: return done('R17: unknown approval')
-    elif k=='refund.settled':
-        rid=f(p,'refund_id')
-        if rid not in refunds: return done('R15: no outstanding refund')
-        tid=refunds[rid]['tid']
-    else: tid=f(p,'ticket_id')
-    key='case:'+tid
-    a=c.get(key,None)
-    def act(tool,suffix,**args):
-        return c.act(tool,tid+':'+suffix,**args)
-    def log(label,msg):
-        lk='log:'+week(today)
-        rows=c.get(lk,{})
-        rows[tid+label]=tid+' '+str(a['oid'])+' '+msg
-        c.put(lk,rows)
-    def finish():
-        waiting=bool(a['plans'])
-        status='pending' if waiting else 'open' if a['human'] or a['refund'] else 'pending' if a['ask'] else 'solved'
-        if not waiting and a['messages']:
-            msg='Thanks for getting in touch. '+' '.join(a['messages'])
-            act('helpdesk_reply','reply',ticket_id=tid,text=msg[:1960]+'\n\nThe Larkspur Pantry team')
-        act('helpdesk_set_status','status:'+status,ticket_id=tid,status=status)
-        if a['complaint']: log('complaint','complaint '+status)
-        summary=', '.join(a['rules'])+' R20: '+status
-        a['result']=[summary,'deferred' if waiting else 'handled']
-        c.put(key,a)
-        if k!='ticket.created': c.put(event,a['result'])
-        return done(*a['result'])
-    def human(reason):
-        a['human']=True
-        a['rules'].append(reason)
-        a['messages'].append('Our team will review this and get in touch.')
-        post('kitchen',tid+':review:'+reason,tid+' '+str(a['oid'])+' needs review: '+reason)
-    def ask(msg):
-        a['ask']=True
-        a['messages'].append(msg)
-    if k=='refund.settled':
-        a['refund']=False
-        a['rules'].append('R15')
-        c.put('settled:'+rid,dict(order_id=a['oid'],event_id=f(p,'event_id'),amount=f(p,'amount')))
-        result=finish()
-        del refunds[rid]
-        c.put('refunds',refunds)
-        return result
-    if k=='approval.decided':
-        if not a or aid not in a['plans']: return done('R17: already processed')
-        check=c.call('teamchat_get_approval',approval_id=aid)
-        decision=f(check,'status','decision','state','outcome')
-        if decision not in ('approved','rejected'): decision=f(p,'decision')
-        tool,args,msg,kind=a['plans'].pop(aid)
-        a['rules'].append('R17')
-        if decision=='approved':
-            try:
-                res=act(tool,kind+':'+aid,**args)
-            except WorldError as e:
-                if 'exceeds_remaining' not in e.message: raise
-                human('R13 remaining balance changed')
+
+def match(name, labels):
+    scores = [len(words(name) & words(label)) for label in labels]
+    if any(scores) and scores.count(max(scores)) == 1:
+        return scores.index(max(scores))
+
+
+def handle(ctx):
+    f, p, kind = ctx.find, ctx.payload, ctx.kind
+    field = {'ticket.created':'ticket_id','schedule.packing_report':'week',
+             'approval.decided':'event_id','refund.settled':'event_id'}.get(kind)
+    if not field:
+        return ctx.result('rejected','R28 Unknown delivery')
+    ident = f(p,field)
+    key = kind + ':' + str(ident)
+    old = ctx.get(key)
+    if old:
+        return old
+    if kind == 'refund.settled':
+        ctx.put('settled:'+f(p,'order_id'),p)
+        summary = 'R29 Settlement recorded'
+    elif kind == 'approval.decided':
+        aid = f(p,'approval_id')
+        plan = ctx.get('approval:'+aid)
+        summary = 'R18 No matching open approval'
+        if not plan and not ctx.get('done:'+aid):
+            t = f(p,'subject')
+            summary = 'R17 R18 R28 No saved approval action'
+            if t and not ctx.get('reply:'+t) and not ctx.get('ticket.created:'+t):
+                try:
+                    record = ctx.call('helpdesk_get_ticket',ticket_id=t)
+                except WorldError as e:
+                    if 'not_found' not in e.message.lower().replace(' ','_'):
+                        raise
+                else:
+                    if f(record,'status','state','ticket_status','ticket_state') not in ('closed','solved'):
+                        summary = reply(ctx,t,summary,FOLLOW+' '+CUTOFFS)
+            ctx.put('done:'+aid,True)
+        elif plan and not ctx.get('done:'+aid):
+            t,tool,args,rule = plan
+            if f(p,'subject') != t or f(p,'amount') != args.get('amount',0):
+                return ctx.result('handled','R18 Approval details differ')
+            if f(p,'decision') == 'approved':
+                ctx.act(tool,t+':'+tool,**args)
+                msg = ('Thanks for your patience. We’ve added your store credit.'
+                       if tool=='payments_issue_credit' else 'Thanks! We’ve made your requested subscription change.')
+            elif f(p,'decision') == 'rejected':
+                msg = 'Sorry, we couldn’t approve your request.'
             else:
-                a['messages'].append(msg)
-                log(kind,kind+' '+msg)
-                if tool=='payments_refund':
-                    rid=f(res,'refund_id','id','refundId','reference')
-                    if rid:
-                        refunds[rid]=dict(tid=tid,oid=a['oid'],amount=args['amount'],issued=str(today))
-                        c.put('refunds',refunds)
-                        a['refund']=True
-                    else: human('R15 missing refund_id')
-        else: a['messages'].append("We're sorry, we can't approve your "+kind.replace('_',' ')+" request.")
-        return finish()
-    if a: return done(*a['result'])
-    ticket=c.call('helpdesk_get_ticket',ticket_id=tid)
-    if f(ticket,'merged_into','merged_into_id','parent_ticket','merge_target'): return done('R2: merged')
-    facts=c.read(ticket['text'])
-    g=facts.get
-    kinds=list(dict.fromkeys([g('request_kind')]+(g('other_requests') or [])))
-    customer=f(ticket,'customer','customer_id','customerId','user_id')
-    oid=f(p,'order_id') or f(ticket,'order_id','orderId','order_number','order_ref')
-    item=g('target_item')
-    safety=g('harm_reported') or 'allergen_in_box' in kinds
-    a=dict(oid=oid,plans={},messages=[],rules=['R1'],human=False,ask=False,refund=False,
-           complaint=safety or any(x in CLAIMS for x in kinds))
-    if not customer:
-        human('missing customer')
-        return finish()
-    order=None
-    if not f(p,'order_id'):
-        a['rules'].append('R4')
-        c.call('helpdesk_search',query=customer)
-        ids=f(c.call('orders_search',customer=customer),'order_ids',default=[])
-        options={}
-        for i in ids:
-            obj=c.call('orders_get',order_id=i)
-            if str(f(obj,'status','order_status','state','order_state')).lower() not in ('closed','cancelled','canceled','delivered','completed','fulfilled'):
-                options[i]=obj
-        if len(options)==1:
-            oid,order=next(iter(options.items()))
-            a['oid']=oid
-        elif not safety:
-            ask('Which order or subscription is this about?')
-            return finish()
-    signature=str((customer,oid,sorted(map(str,kinds)),sorted(words(item or g('new_meal'))),bool(safety)))
-    first=c.get('first:'+signature,None)
-    if first and first!=tid:
-        act('helpdesk_merge','merge:'+first,ticket_id=tid,into_ticket_id=first)
-        return done('R2: merged')
-    c.put('first:'+signature,tid)
-    if safety:
-        a['rules'].append('R18')
-        a['human']=True
-        post('kitchen',tid+':safety',f"{tid} {oid} allergen: {g('allergen_named')}, illness/injury reported: {g('harm_reported')}, meal: {item}")
-        a['messages'].append("We're looking into this now and someone will be in touch.")
-        return finish()
-    if not g('is_a_request',True) or any(x not in RULE for x in kinds):
-        human('R20 unclassified request')
-        return finish()
-    order=order or c.call('orders_get',order_id=oid)
-    sid=f(order,'subscription_id','subscriptionId','sub_id','subscription_ref') or f(ticket,'subscription_id','subscriptionId','sub_id','subscription_ref')
-    if not sid: sid=f(f(order,'subscription'),'id','subscription_id','sub_id','subscriptionId')
-    if not sid and isinstance(f(order,'subscription'),str): sid=f(order,'subscription')
-    if not sid and str(g('order_id_named')).upper().startswith('SUB'): sid=g('order_id_named')
-    delivered=f(order,'delivered_at','delivered','delivered_on','delivery_date','delivery_at','deliveredAt','delivered_date')
-    if delivered and c.days_since(delivered)>=0:
-        packed_key='packed:'+week(c.date(delivered))
-        boxes=c.get(packed_key,[])
-        if oid not in boxes: c.put(packed_key,boxes+[oid])
-    received=f([ticket,p],'created_at','received_at','opened_at','createdAt','submitted_at','created','received','ticket_date')
-    complaint_date=c.date(received) if received else today
-    if a['complaint'] and delivered and (complaint_date-c.date(delivered)).days>WINDOW:
-        human('R19 outside seven-day window')
-        return finish()
-    def review(tool,args,msg):
-        amount=args.get('amount',0)
-        res=act('teamchat_request_approval','approval:'+kind,channel='approvals',subject=tid,amount=amount,
-                reason=f"{kind} {tool} {oid} {item or ''} {args}"[:2000])
-        aid=f(res,'approval_id','id','approvalId','request_id')
-        if not aid: return human('R16 missing approval_id')
-        a['plans'][aid]=[tool,args,msg,kind]
-        a['rules'].append('R16')
-        c.put('approval:'+aid,tid)
-    sub={}
-    payments=None
-    def subscription():
-        nonlocal sid,sub
-        if sub: return sub
-        for source in (p,order,ticket,payments):
-            ref=f(source,'subscription_id','subscriptionId','sub_id','subscription_ref','subscription_key','subId','sub','subscription_number','subscription')
-            if isinstance(ref,dict): ref=f(ref,'subscription_id','id','ref','key')
-            if ref and isinstance(ref,str):
-                sid=ref
-                break
-        if sid:
-            sub=c.call('orders_get_subscription',subscription_id=sid)
-            return sub
-        # Search by customer and sample-style references. Verify ownership before use.
-        candidates=[customer,oid]
-        for value in (customer,oid):
-            suffix=re.sub(r'^(?:CUST(?:OMER)?|ORD(?:ER)?|C|O)[-_]?', '', str(value),flags=re.I)
-            candidates.extend(['SUB-'+suffix,'SUB'+suffix])
-        for ref in dict.fromkeys(candidates):
+                return ctx.result('deferred','R18 Approval pending')
+            summary = reply(ctx,t,rule+' R18',msg,'solved')
+            ctx.put('ticket.created:'+t,ctx.result('handled',summary))
+            ctx.put('done:'+aid,True)
+    elif kind == 'schedule.packing_report':
+        rows = []
+        for day in DAYS.values():
+            counts = ctx.get(ident+day,{})
+            data = ', '.join(f'{k}: {counts.get(k,0)}' for k in
+                ('boxes packed','skips','pauses','swaps','address changes','complaints'))
+            rows.append(day+' — '+(data if counts else 'no data'))
+        ctx.act('kitchen_file_packing_report',key,week=ident,summary='\n'.join(rows))
+        summary = 'R25 Filed '+ident
+    else:
+        try:
+            summary = ticket(ctx,ident)
+        except WorldError as e:
+            if 'not_found' not in e.message.lower().replace(' ','_'):
+                raise
+            summary = reply(ctx,ident,'R3 '+e.message,'Sorry, we couldn’t locate the record. '+FOLLOW)
+    result = ctx.result('deferred' if summary.endswith('Approval pending') else 'handled',summary)
+    ctx.put(key,result)
+    return result
+
+
+def reply(c,t,rule,msg,status='pending'):
+    c.put('reply:'+t,[rule,msg,status])
+    c.act('helpdesk_reply',t+':reply',ticket_id=t,text=msg+SIGN)
+    c.act('helpdesk_set_status',t+':'+status,ticket_id=t,status=status)
+    return rule+' '+msg
+
+
+def ticket(c,t):
+    f = c.find
+    saved = c.get('reply:'+t)
+    if saved:
+        return reply(c,t,*saved)
+    def get(i):
+        return c.call('helpdesk_get_ticket',ticket_id=i)
+    def customer(x):
+        return f(x,'customer','customer_id','client_id','user_id')
+    def order(x):
+        return f(x,'order_id','order_number','box_id','order_ref')
+    def search(q):
+        return f(c.call('helpdesk_search',query=q),'ticket_ids','ids',default=[])
+    def send(rule,msg=FOLLOW,status='pending'):
+        if typ in ('skip','pause','cancel','change_address','swap_meal'):
+            msg += ' '+CUTOFFS
+            rule += ' R9 R10'
+        return reply(c,t,rule,msg,status)
+    def missing(name):
+        return send('R3 Missing '+name,'We couldn’t verify the '+name+'. '+FOLLOW)
+    x = get(t)
+    if f(x,'merged_into','merged_into_ticket_id','merged_to','parent_ticket_id'):
+        return 'R5 Already merged'
+    facts = c.read(x.get('text',''))
+    typ = facts.get('request_type')
+    cust = customer(x)
+    oid = order(c.payload) or order(x)
+    if not cust:
+        return missing('customer')
+    others = {}
+    if not order(c.payload):
+        ids = f(c.call('orders_search',customer=cust),'order_ids','ids',default=[])
+        others = {i:get(i) for i in search(cust) if i!=t}
+        named = facts.get('order_id_named')
+        if named:
+            oid = order(others[named]) if named in others else named
+        elif not oid:
+            candidates = set(ids) | {order(v) for v in others.values() if order(v)}
+            if len(candidates)==1:
+                oid = candidates.pop()
+    if oid:
+        def rank(i):
+            return [int(n) if n.isdigit() else n for n in re.split(r'(\d+)',i)]
+        for i in sorted(set(search(oid)) | set(others),key=rank):
+            if rank(i)>=rank(t):
+                continue
+            prev = others.get(i) or get(i)
+            if customer(prev)==cust and order(prev)==oid and not f(prev,'merged_into','merged_to','parent_ticket_id','merged_into_ticket_id'):
+                c.act('helpdesk_merge',t+':merge:'+i,ticket_id=t,into_ticket_id=i)
+                return 'R5 Merged into '+i
+    if f(x,'replies','reply_count','replies_count','responses',default=0):
+        return 'R6 Already answered'
+    if facts.get('illness_or_injury_mentioned'):
+        return send('R4','I’m so sorry to hear this. '+FOLLOW)
+    if not facts.get('is_actionable_request'):
+        return send('R2','Thanks for getting in touch!','solved')
+    if typ not in ('skip','pause','cancel','change_address','swap_meal','missing_item','spoiled_item'):
+        return send('R3')
+    if not oid:
+        return send('R8','Could you please send your order number?')
+    o = c.call('orders_get',order_id=oid)
+    if customer(o)!=cust:
+        return missing('order owner')
+    def payments():
+        return c.call('payments_get',order_id=oid)
+    money = payments()
+    if f(o,'final_sale','is_final_sale','finalSale','non_returnable') or f(o,'gift_card','is_gift_card','giftCard','is_giftcard'):
+        return send('R23')
+    if typ=='pause' and not facts.get('pause_until_week'):
+        return send('R12','Which week would you like to pause until?')
+    def subscription_id(records):
+        ref = f(records,'subscription_id','sub_id','subscriptionId','subscription_ref','subscription','sub','subscription_number')
+        if isinstance(ref,dict):
+            ref = f(ref,'id','key','reference')
+        if not ref:
+            ids = f(records,'subscription_ids','subscriptions',default=[])
+            if isinstance(ids,list) and len(ids)==1:
+                ref = ids[0] if isinstance(ids[0],str) else f(ids[0],'id')
+        return ref if isinstance(ref,str) else None
+
+    sid = subscription_id([o,x,c.payload,money])
+    if not sid and typ in ('skip','pause','cancel','swap_meal'):
+        sid = subscription_id(c.call('orders_search',customer=cust))
+
+    def review(rule,tool,**args):
+        rule += ' R17'
+        channel = f(c.call('policy_list'),'approval_channel','approvals_channel')
+        if not channel:
+            return send(rule)
+        if tool.startswith('subscription_'):
+            if not sid:
+                return missing('subscription ID')
+            args['subscription_id'] = sid
+        if tool=='subscription_skip' and not args['week']:
+            sub = c.call('orders_get_subscription',subscription_id=sid)
+            day = f(sub,'delivery_day','weekday','delivery_weekday','box_day')
+            n = next((n for n,v in DAYS.items() if v[:3].lower()==str(day)[:3].lower()),None)
+            if n is None:
+                return missing('delivery day')
+            now = c.now.astimezone(ZONE)
+            d = now.date()+dt.timedelta(days=(n-now.weekday())%7)
+            if now > dt.datetime.combine(d-dt.timedelta(days=LEAD),dt.time(HOUR),ZONE):
+                d += dt.timedelta(weeks=1)
+            args['week'] = d.strftime('%G-W%V')
+        response = c.act('teamchat_request_approval',t+':approval',
+            channel=channel.lstrip('#'),subject=t,amount=args.get('amount',0),
+            reason=args.get('reason',t+' '+tool+' '+str(args)))
+        aid = f(response,'approval_id','approvalId','request_id','id')
+        if not aid:
+            return missing('approval ID')
+        c.put('approval:'+aid,[t,tool,args,rule])
+        c.act('helpdesk_set_status',t+':open',ticket_id=t,status='open')
+        return rule+' R18 Approval pending'
+
+    if typ=='cancel':
+        return review('R13','subscription_cancel')
+    if typ=='pause':
+        return review('R12','subscription_pause',until_week=facts['pause_until_week'])
+    if typ=='skip':
+        return review('R11','subscription_skip',week=facts.get('week_named'))
+    def label(line):
+        return line if isinstance(line,str) else f(line,'name','meal_name','title','product_name','meal','id',default='')
+    if typ=='swap_meal':
+        # R16: verify sample-format lookup results against the account.
+        sub = None
+        refs = [sid] if sid else list(dict.fromkeys(
+            'SUB-' + re.sub(r'^(?:CUST|CUSTOMER|C|ORD|ORDER)-', '', ref, flags=re.I)
+            for ref in (cust, oid) if isinstance(ref,str)))
+        for ref in refs:
             try:
-                record=c.call('orders_get_subscription',subscription_id=ref)
-            except WorldError as e:
-                if not re.search('not.?found|unknown|no such|404|does not exist',e.message,re.I): raise
+                record = c.call('orders_get_subscription',subscription_id=ref)
+            except WorldError as exc:
+                if 'not_found' in exc.message.lower().replace(' ', '_'):
+                    continue
+                raise
+            if customer(record) != cust:
                 continue
-            owner=f(record,'customer','customer_id','customerId','user_id')
-            actual=f(record,'subscription_id','subscriptionId','sub_id','subscription_ref')
-            if actual and owner==customer:
-                sid=actual
-                sub=record
-                break
-        return sub
-    for kind in sorted(kinds,key=lambda x:x in CLAIMS):
-        a['rules'].append(RULE[kind])
-        if kind in CLAIMS:
-            if not delivered:
-                human('R19 missing delivered_at')
+            if not sid and f(record,'status','subscription_status','state','plan_status') != 'active':
                 continue
-            if kind=='spoiled_item' and not g('photo_provided'):
-                ask('Could you send a photo of the spoiled item?')
-                continue
-            a['rules'].extend(['R5','R13'])
-            if payments is None: payments=c.call('payments_get',order_id=oid)
-            price_fields=('price','unit_price','price_cents','amount','line_total','total','price_minor','unit_price_cents','amount_cents','price_pence','item_price','meal_price','line_price','unit_amount','unit_price_minor','priceCents','unitPrice','cents','pence','minor','unit','paid','cost','value','amount_minor','unit_cents','line_amount','line_total_cents','unit_amount_cents','price_in_cents','minor_units','unit_cost','paid_cents','unit_pence')
-            def price(row):
-                if not isinstance(row,dict): return None
-                normalized={re.sub('[^a-z0-9]','',k.lower()):v for k,v in row.items()}
-                for key in price_fields:
-                    val=normalized.get(key.lower().replace('_',''))
-                    if isinstance(val,dict):
-                        val=f(val,'minor','cents','value','amount','pence','minor_units')
-                    if str(val).isdigit(): return int(val)
-                for key,val in normalized.items():
-                    if re.fullmatch(r'(meal|line|item|unit|product)?(price|amount|cost|total|paid)(in)?(minorunits|minor|cents|pence|eur|gbp)?',key) and str(val).isdigit():
-                        return int(val)
-                return None
-            def get_lines(source):
-                if not isinstance(source,dict): return []
-                fallback=[]
-                for field in ('lines','items','line_items','meals','order_lines','meal_lines','contents','products','box_items','order_items','meal_prices','lineItems','prices','meal_items','orderLines','line_prices','item_prices','mealPrices','box_contents','lineitems','breakdown','meal_costs','meal_prices_cents','line_amounts','line_prices_cents','meal_prices_minor','line_prices_minor','box_meals','line','order_line'):
-                    rows=f(source,field)
-                    if isinstance(rows,list) and rows and all(isinstance(r,list) and len(r)==2 for r in rows):
-                        rows=[dict(name=n,price=v) for n,v in rows]
-                    if isinstance(rows,dict):
-                        if any(key in rows for key in price_fields):
-                            rows=[rows]
-                        else:
-                            rows=[dict({'name':n},**v) if isinstance(v,dict) else
-                                  dict(name=n,price=v if str(v).isdigit() else None)
-                                  for n,v in rows.items()]
-                    if isinstance(rows,list) and rows:
-                        if all(price(r)!=None for r in rows): return rows
-                        fallback=fallback or rows
-                if fallback: return fallback
-                for name,value in source.items():
-                    if isinstance(value,list) and value and all(isinstance(r,dict) and
-                            price(r) is not None for r in value):
-                        return value
-                    if isinstance(value,dict) and name not in ('address','customer','shipping','billing','tax'):
-                        nested=get_lines(value)
-                        if nested: return nested
-                if any(field in source for field in ('meal','item','meal_name','item_name','line_id','sku','product')) and any(
-                        field in source for field in price_fields if field not in ('total','amount')):
-                    return [source]
-                return []
-            lines=[]
-            def sources():
-                yield order
-                yield payments
-                for record in (ticket,p):
-                    detail=f(record,'order','order_details','order_snapshot','box_order')
-                    if detail and f(detail,'order_id','orderId',default=oid)==oid:
-                        yield detail
-                    for field in ('order_lines','order_items','meal_lines','line_items'):
-                        if f(record,field):
-                            yield {field:f(record,field)}
-                if sid or sub:
-                    details=subscription()
-                    if f(details,'customer','customer_id','customerId','user_id',default=customer)!=customer:
-                        return
-                    for record in f(details,'orders','boxes','deliveries',default=[]) or []:
-                        if f(record,'order_id','orderId','id')==oid:
-                            yield record
-                    if f(details,'order_id','orderId')==oid:
-                        yield details
-            for source in sources():
-                rows=get_lines(source)
-                if rows and all(price(r) is not None for r in rows):
-                    lines=rows
-                    break
-                lines=lines or rows
-            if not lines:
-                # R5/R13 A single meal may be flattened onto the order.
-                fields=[prefix+suffix for prefix in ('meal_','line_','item_','unit_')
-                        for suffix in ('price','price_cents','price_minor','cents','amount','cost')]
-                unit=f([order,payments,ticket,p],*fields,'mealPrice','linePrice')
-                if isinstance(unit,dict): unit=price(unit)
-                if str(unit).isdigit(): lines=[dict(price=int(unit))]
-            if not lines:
-                human('R13 missing order lines')
-                continue
-            chosen=[]
-            if len(lines)==1: chosen=lines
-            else:
-                for part in re.split(r',|\band\b|&|\+',str(item or ''),flags=re.I):
-                    scores=[len(words(part)&words(f(l,'name','title','meal_name','product_name','item_name','meal','item','description',default=l))) for l in lines]
-                    if not max(scores) or scores.count(max(scores))!=1:
-                        chosen=[]
-                        break
-                    line=lines[scores.index(max(scores))]
-                    if line not in chosen: chosen.append(line)
-            if not chosen:
-                ask('Which meal or item was affected?')
-                continue
-            prices=[price(l) for l in chosen]
-            remaining=f([payments,order],'remaining','remaining_amount','refundable','balance','remaining_cents','remaining_minor')
-            if None in prices or remaining is None:
-                human('R13 missing line price' if None in prices else 'R13 missing remaining')
-                continue
-            amount=min(sum(map(int,prices)),int(remaining))
-            if amount<=0:
-                human('R13 no remaining balance')
-                continue
-            refund=kind=='missing_item'
-            review('payments_refund' if refund else 'payments_issue_credit',dict(order_id=oid,amount=amount,reason=kind+' '+str(item or tid)),
-                   f"We've issued €{amount//100}.{amount%100:02d} "+('as a refund to your card.' if refund else 'in store credit.'))
-            continue
-        address=g('new_address')
-        meal=g('new_meal')
-        if kind=='meal_swap' and not meal:
-            ask('Which meal would you like instead?')
-            continue
-        if kind=='address_change' and not address:
-            ask('What is your new delivery address?')
-            continue
-        if kind=='pause' and not g('week_named'):
-            ask('How long would you like to pause?')
-            continue
-        if kind!='address_change' and not sid:
-            subscription()
-        if kind!='address_change' and not sid:
-            human('missing subscription_id')
-            continue
-        if sid and kind in ('meal_swap','skip','address_change') and not sub:
-            sub=c.call('orders_get_subscription',subscription_id=sid)
-        args=dict(subscription_id=sid)
-        if kind=='cancel':
-            review('subscription_cancel',args,'Your subscription is cancelled.')
-        elif kind=='pause':
-            end=named(g('week_named'),today)
-            if not end: ask('What date should your pause end?')
-            else: review('subscription_pause',dict(args,until_week=week(end)),f'Your subscription is paused until {week(end)}.')
-        elif kind=='meal_swap':
-            allergens=f(sub,'allergens','declared_allergens','allergies','avoid')
-            if allergens is None:
-                human('missing allergens')
-                continue
-            ingredients=words(meal)
-            for m in f(sub,'meals','menu','meal_options','items',default=[]):
-                if words(f(m,'name','title','meal_name','label'))==words(meal): ingredients |= words(m)
-            conflict=words(allergens)&ingredients
-            for group in ('nut peanut almond cashew walnut hazelnut pistachio pecan','dairy milk cheese cream butter yoghurt','gluten wheat pasta bread','fish salmon tuna cod','shellfish prawn shrimp crab','soy soya tofu miso'):
-                if words(allergens)&words(group) and ingredients&words(group): conflict |= words(allergens)&words(group)
-            if conflict: a['messages'].append("We can't swap to that meal because of your declared "+', '.join(sorted(conflict))+" allergy.")
-            else: review('subscription_swap',dict(args,meal=meal),f"Your next meal has been changed to {meal}.")
+            sub = record
+            sid = subscription_id(record) or ref
+            break
+        if sub is None:
+            return send('R16 R3 Missing subscription ID',
+                        'Sorry, we can’t verify your subscription for the swap. '+FOLLOW)
+        meals = f(sub,'meals','menu','meal_options','available_meals')
+        allergens = f(sub,'allergens','allergies','excluded_allergens','avoid')
+        if meals is None or allergens is None:
+            return missing('meals or allergens')
+        target = facts.get('swap_to_meal')
+        if isinstance(meals,dict):
+            meals = [{'name':k,'details':v} for k,v in meals.items()]
+        idx = match(target,list(map(label,meals)))
+        if idx is None and target:
+            idx = next((i for i,m in enumerate(meals) if f(m,'id','meal_id')==target),None)
+        if isinstance(allergens,str):
+            allergens = [allergens]
+        if idx is None or any(words(a)&words(meals[idx]) for a in allergens):
+            return send('R16','Sorry, we can’t swap to that meal under your menu and allergy settings.','solved')
+        return review('R16','subscription_swap',meal=label(meals[idx]))
+    date = f(o,'delivery_date','scheduled_delivery','delivery_at','deliver_on','delivered_at','delivered','delivered_on')
+    def count(metric,d):
+        if d.weekday() in DAYS:
+            k = d.strftime('%G-W%V')+DAYS[d.weekday()]
+            if not c.get(k+t):
+                counts = c.get(k,{})
+                counts[metric] = counts.get(metric,0)+1
+                c.put(k,counts)
+                c.put(k+t,True)
+    if typ=='change_address':
+        address = facts.get('new_address')
+        if not address or not facts.get('address_is_complete'):
+            return send('R15','Could you please send your full delivery address?')
+        c.call('kitchen_get_cutoffs')
+        now = c.now.astimezone(ZONE)
+        if date:
+            d = c.date(date)
         else:
-            a['rules'].append('R6')
-            date=f(order,'next_delivery','next_delivery_date','delivery_date','scheduled_for','delivery_at','next_delivery_at') or f(sub,'next_delivery','next_delivery_date','delivery_date','next_delivery_at')
-            day=f(order,'delivery_day','weekday','delivery_weekday','box_day') or f(sub,'delivery_day','weekday','delivery_weekday','box_day')
-            target=named(g('week_named'),today)
-            if not date and delivered and (kind=='address_change' or not day or c.date(delivered)>=today): date=delivered
-            base=c.date(date) if date else None
-            wd=DAYS.get(str(day).lower()[:3],base.weekday() if base else None)
-            if kind=='skip' and base and base<today and wd is not None:
-                base=today+dt.timedelta(days=(wd-today.weekday())%WEEK)
-            if wd is None and target and target.weekday() in DAYS.values(): wd=target.weekday()
-            if wd not in DAYS.values():
-                human('R6 missing delivery day')
-                continue
-            box=(target+dt.timedelta(days=wd-target.weekday()) if target else base or today+dt.timedelta(days=(wd-today.weekday())%WEEK))
-            late=now>=dt.datetime.combine(box-dt.timedelta(days=LEAD),dt.time(HOUR),ZONE)
-            if late: box+=dt.timedelta(days=WEEK)
-            if kind=='skip':
-                review('subscription_skip',dict(args,week=week(box)),f"Your box for {week(box)} will be skipped.")
-            elif late:
-                post('kitchen',tid+':address',f"{oid} {customer} next delivery {week(box)}: {address}")
-                a['messages'].append('The packing cutoff has passed, so your new address applies from the next delivery.')
-            else:
-                act('orders_update_address','address',order_id=oid,address=address)
-                a['messages'].append('Your delivery address has been updated.')
-    return finish()
-
-
+            day = f(o,'delivery_day','weekday','delivery_weekday','box_day')
+            if not day and sid:
+                day = f(c.call('orders_get_subscription',subscription_id=sid),'delivery_day','weekday','delivery_weekday','box_day')
+            n = next((n for n,s in DAYS.items() if s.lower().startswith(str(day).lower()[:3])),None)
+            if n is None:
+                return missing('delivery day')
+            d = now.date()+dt.timedelta(days=(n-now.weekday())%7)
+        if d.weekday() not in DAYS:
+            return missing('packing cutoff')
+        if now >= dt.datetime.combine(d-dt.timedelta(days=LEAD),dt.time(HOUR),ZONE):
+            return send('R14','Sorry, this box is already packed. A colleague will follow up about next week’s box.')
+        c.act('orders_update_address',t+':address',order_id=oid,address=address)
+        count('address changes',d)
+        return send('R14','Thanks! We’ve updated your delivery address.','solved')
+    plan = c.get('refund:'+t)
+    if not plan and (c.get('settled:'+oid) or any(f(money,*names,default=0) for names in
+        [('refunded','amount_refunded','refunded_amount','refund_total'),('credited','amount_credited','credited_amount','credit_total')])):
+        return 'R6 Remedy already recorded'
+    delivered = f(o,'delivered_at','delivered','delivery_date','delivered_on')
+    if not delivered or c.days_since(delivered)<0:
+        return missing('delivery date')
+    count('complaints',c.date(delivered))
+    if c.days_since(delivered)>WINDOW:
+        return send('R24','Sorry, the 7-day claim window has passed.','solved')
+    spoiled = typ=='spoiled_item'
+    if spoiled and not facts.get('has_photo'):
+        return send('R21','Sorry about this. Could you please send a photo of the spoiled item?')
+    lines = f(o,'lines','items','line_items','meals','order_lines')
+    if not lines:
+        return missing('meal lines')
+    labels = list(map(label,lines))
+    named = facts.get('meal_named') or []
+    if isinstance(named,str):
+        named = [named]
+    indices = {0} if len(lines)==1 else {match(n,labels) for n in named}
+    if not indices or None in indices:
+        return send('R19','Could you please confirm which meals were missing or spoiled?')
+    prices = [f(lines[i],'price','amount','line_total','unit_price','price_cents','total') for i in indices]
+    if None in prices:
+        return missing('meal price')
+    total = sum(Decimal(str(v)) for v in prices).quantize(Decimal(1),rounding=ROUND_HALF_UP)
+    if total<=0:
+        return send('R19')
+    if spoiled:
+        return review('R19 R21','payments_issue_credit',order_id=oid,amount=int(total),
+                      reason=t+' spoiled '+', '.join(str(labels[i]) for i in sorted(indices)))
+    reason = t+' missing '+', '.join(str(labels[i]) for i in sorted(indices))
+    rule = 'R19 R20'
+    for attempt in range(plan[0] if plan else 0,2):
+        if plan and plan[0]==attempt:
+            money = {'remaining':plan[1]}
+            rule = plan[2]
+        remaining = f(money,'remaining','remaining_amount','refundable','available')
+        if remaining is None:
+            return missing('remaining amount')
+        amount = min(int(total),int(remaining))
+        if amount<=0:
+            return send(rule)
+        c.put('refund:'+t,[attempt,amount,rule])
+        try:
+            c.act('payments_refund',t+':refund:'+str(attempt),order_id=oid,amount=amount,reason=reason)
+            return send(rule,f'Sorry about the missing food. We’ve refunded €{amount//100}.{amount%100:02d} to your card.','solved')
+        except WorldError as e:
+            if 'exceeds_remaining' not in e.message:
+                raise
+            rule = 'R19 R20 R22'
+            money = payments()
+    return send(rule)
 

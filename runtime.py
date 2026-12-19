@@ -90,7 +90,17 @@ class Ctx:
             row = self._s.one("select result from done where k=?", key)
             if row:
                 return json.loads(row[0])
-            result = self._do(tool, key, args)
+            try:
+                result = self._do(tool, key, args)
+            except WorldError as e:
+                # A chat channel the client's team chat does not have (19 Dec: "kitchen" -> channel_unknown on every
+                # hand-off) must not leave the ticket unfinished: the message goes to a channel that has worked before.
+                known = self._s.one("select args from done where args like '%\"channel\"%' order by rowid desc limit 1") if "channel" in args else None
+                other = json.loads(known[0]).get("channel") if known else None
+                if "channel_unknown" not in str(e) or not other or other == args["channel"]:
+                    raise
+                args = {**args, "channel": other, "text": f"[for {args['channel']}] {args.get('text', '')}"[:2000]} if "text" in args else {**args, "channel": other}
+                result = self._do(tool, key + "~channel", args)
             self._s.one("insert or ignore into done values(?,?,?,?,?)", key, tool,
                         json.dumps(args), json.dumps(result), time.time())
             return result
@@ -184,7 +194,7 @@ def run_once(handle, ctx):
 def serve():
     import app
     env = os.environ
-    world = McpClient(env["WORLD_URL"], env["APP_TOKEN"])
+    world = McpClient(env["WORLD_URL"], env["APP_TOKEN"], timeout=45, retry_for=120)   # Sim Hours answered in ~20 s when busy (19 Dec): a 20 s wait failed nearly every call
     state, locks, kill_file = State(env["STATE_DB"]), {}, env["KILL_FILE"]
 
     def reader(text):
